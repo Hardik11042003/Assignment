@@ -1,11 +1,11 @@
-from flask import Flask, request, jsonify
+from flask import Flask, request, jsonify, g
 from flask_cors import CORS
 import bcrypt
 import jwt
 import os
 from datetime import datetime, timedelta
 import pandas as pd
-import mysql.connector
+import sqlite3
 from functools import wraps
 from dotenv import load_dotenv
 
@@ -14,25 +14,46 @@ load_dotenv()
 app = Flask(__name__)
 CORS(app)
 
-# Database configuration with error handling
-try:
-    db = mysql.connector.connect(
-        host=os.getenv("DB_HOST", "localhost"),
-        user=os.getenv("DB_USER", "root"),
-        password=os.getenv("DB_PASSWORD", ""),
-        database=os.getenv("DB_NAME", "leads_db")
-    )
-    cursor = db.cursor(dictionary=True)
-    print("Database connected successfully")
-except Exception as e:
-    print(f"Database connection error: {e}")
-    db = None
-    cursor = None
+DB_PATH = os.getenv("SQLITE_DB_PATH", "leads.db")
+
+def dict_factory(cursor, row):
+    return {col[0]: row[idx] for idx, col in enumerate(cursor.description)}
+
+def get_db():
+    if 'db' not in g:
+        g.db = sqlite3.connect(DB_PATH)
+        g.db.row_factory = dict_factory
+    return g.db
+
+@app.teardown_appcontext
+def teardown_db(exception):
+    db = g.pop('db', None)
+    if db is not None:
+        db.close()
+
+def init_db():
+    """Initializes the database schema if it doesn't exist."""
+    schema_path = os.path.join(os.path.dirname(__file__), "schema.sql")
+    if os.path.exists(schema_path):
+        conn = sqlite3.connect(DB_PATH)
+        try:
+            with open(schema_path, "r") as f:
+                schema_sql = f.read()
+            conn.executescript(schema_sql)
+            conn.commit()
+            print("Database initialized successfully.")
+        except Exception as e:
+            print(f"Error initializing database: {e}")
+        finally:
+            conn.close()
+
+# Initialize DB on startup
+init_db()
 
 @app.route("/register", methods=["POST"])
 def register():
-    if not db or not cursor:
-        return jsonify({"error": "Database not connected. Check DB credentials in backend/.env"}), 500
+    db = get_db()
+    cursor = db.cursor()
     data = request.json
     username = data.get("username")
     password = data.get("password")
@@ -40,19 +61,23 @@ def register():
     hashed = bcrypt.hashpw(
         password.encode("utf-8"),
         bcrypt.gensalt()
-    )
+    ).decode("utf-8")
 
     query = """
         INSERT INTO users(username, password)
-        VALUES(%s, %s)
+        VALUES(?, ?)
     """
 
-    cursor.execute(
-        query,
-        (username, hashed)
-    )
-
-    db.commit()
+    try:
+        cursor.execute(
+            query,
+            (username, hashed)
+        )
+        db.commit()
+    except sqlite3.IntegrityError:
+        return jsonify({"error": "Username already exists"}), 400
+    except Exception as e:
+        return jsonify({"error": f"Database error: {e}"}), 500
 
     return jsonify({
         "message": "User Registered"
@@ -60,15 +85,15 @@ def register():
 
 @app.route("/login", methods=["POST"])
 def login():
-    if not db or not cursor:
-        return jsonify({"error": "Database not connected. Check DB credentials in backend/.env"}), 500
+    db = get_db()
+    cursor = db.cursor()
     data = request.json
     username = data.get("username")
     password = data.get("password")
 
     query = """
         SELECT * FROM users
-        WHERE username=%s
+        WHERE username=?
     """
 
     cursor.execute(query, (username,))
@@ -79,9 +104,13 @@ def login():
             "error": "User not found"
         }), 404
 
+    user_password = user["password"]
+    if isinstance(user_password, bytes):
+        user_password = user_password.decode("utf-8")
+
     if bcrypt.checkpw(
         password.encode("utf-8"),
-        user["password"].encode("utf-8")
+        user_password.encode("utf-8")
     ):
 
         token = jwt.encode({
@@ -110,12 +139,15 @@ def token_required(f):
             }), 401
 
         try:
+            # Handle Bearer prefix if present
+            if token.startswith("Bearer "):
+                token = token.split(" ")[1]
             jwt.decode(
                 token,
                 os.getenv("JWT_SECRET", "your-secret-key"),
                 algorithms=["HS256"]
             )
-        except:
+        except Exception:
             return jsonify({
                 "error": "Invalid Token"
             }), 401
@@ -127,8 +159,8 @@ def token_required(f):
 @app.route("/leads", methods=["GET", "POST"])
 @token_required
 def leads():
-    if not db or not cursor:
-        return jsonify({"error": "Database not connected. Check DB credentials in backend/.env"}), 500
+    db = get_db()
+    cursor = db.cursor()
     if request.method == "POST":
         data = request.json
         name = data.get("name")
@@ -138,7 +170,7 @@ def leads():
 
         query = """
             INSERT INTO leads(name, phone, source, notes)
-            VALUES(%s, %s, %s, %s)
+            VALUES(?, ?, ?, ?)
         """
 
         cursor.execute(query, (name, phone, source, notes))
@@ -156,15 +188,15 @@ def leads():
 @app.route("/filter-leads", methods=["GET"])
 @token_required
 def filter_leads():
-    if not db or not cursor:
-        return jsonify({"error": "Database not connected. Check DB credentials in backend/.env"}), 500
+    db = get_db()
+    cursor = db.cursor()
     start = request.args.get("start")
     end = request.args.get("end")
 
     query = """
         SELECT * FROM leads
         WHERE DATE(created_at)
-        BETWEEN %s AND %s
+        BETWEEN ? AND ?
     """
 
     cursor.execute(query, (start, end))
@@ -175,8 +207,8 @@ def filter_leads():
 @app.route("/export-excel", methods=["GET"])
 @token_required
 def export_excel():
-    if not db or not cursor:
-        return jsonify({"error": "Database not connected"}), 500
+    db = get_db()
+    cursor = db.cursor()
     
     cursor.execute("SELECT * FROM leads")
     data = cursor.fetchall()
@@ -192,16 +224,16 @@ def export_excel():
 @app.route("/update-status/<int:id>", methods=["PUT"])
 @token_required
 def update_status(id):
-    if not db or not cursor:
-        return jsonify({"error": "Database not connected"}), 500
+    db = get_db()
+    cursor = db.cursor()
     
     data = request.json
     status = data.get("status")
 
     query = """
         UPDATE leads
-        SET status=%s
-        WHERE id=%s
+        SET status=?
+        WHERE id=?
     """
 
     cursor.execute(query, (status, id))
@@ -214,12 +246,12 @@ def update_status(id):
 @app.route("/delete-lead/<int:id>", methods=["DELETE"])
 @token_required
 def delete_lead(id):
-    if not db or not cursor:
-        return jsonify({"error": "Database not connected"}), 500
+    db = get_db()
+    cursor = db.cursor()
     
     query = """
         DELETE FROM leads
-        WHERE id=%s
+        WHERE id=?
     """
 
     cursor.execute(query, (id,))
@@ -231,10 +263,17 @@ def delete_lead(id):
 
 @app.route("/health", methods=["GET"])
 def health():
+    try:
+        db = get_db()
+        db.execute("SELECT 1")
+        db_status = "connected"
+    except Exception:
+        db_status = "disconnected"
     return jsonify({
         "status": "healthy",
-        "database": "connected" if db else "disconnected"
+        "database": db_status
     })
 
 if __name__ == "__main__":
     app.run(debug=True, port=5000)
+

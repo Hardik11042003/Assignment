@@ -19,12 +19,10 @@ Flask-based REST API for lead management with JWT authentication.
 
 2. **Configure environment variables:**
    - Copy `.env.example` to `.env`
-   - Update the values with your database credentials
+   - The default configuration uses SQLite, which stores the database locally as `leads.db`.
 
 3. **Set up the database:**
-   ```bash
-   mysql -u root -p < schema.sql
-   ```
+   - The SQLite database is automatically created and initialized with the schema on application startup. No manual database setup or commands are required.
 
 4. **Run the application:**
    ```bash
